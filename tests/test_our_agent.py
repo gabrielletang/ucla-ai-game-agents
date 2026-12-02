@@ -203,7 +203,7 @@ def test_turn_code_plan_is_sensible_and_model_sees_damage_numbers():
         assert decision["slot_1"]["move_id"] != "earthquake"
 
 
-def test_fake_out_is_marked_as_failing_after_first_turn():
+def test_fake_out_is_excluded_after_first_turn_when_other_moves_exist():
     seen = []
     agent, _, _ = make_agent(lambda p, n, s: seen.append(p) or {"slot_0": p["code_baseline"]["slot_0"],
                                                                 "slot_1": p["code_baseline"]["slot_1"],
@@ -211,7 +211,9 @@ def test_fake_out_is_marked_as_failing_after_first_turn():
     agent.choose_action(turn_state(turn=1), POKEMON)
     agent.choose_action(turn_state(turn=2), POKEMON)
     fake_out_t2 = [d for d in seen[1]["slot_0_choices"].values() if d.startswith("Fake Out")]
-    assert fake_out_t2 and all("FAIL" in d for d in fake_out_t2)
+    assert not fake_out_t2
+    assert any(d.startswith("Fake Out") for d in seen[0]["slot_0_choices"].values())
+    assert seen[1]["code_baseline"]["slot_0"] in seen[1]["slot_0_choices"]
 
 
 def test_turn_falls_back_to_code_plan_and_skips_model_when_bank_is_low():
@@ -227,6 +229,30 @@ def test_model_answer_targeting_illegal_target_is_rejected_then_code_plan_played
     agent, provider, _ = make_agent(lambda *_: {"slot_0": "1:7", "slot_1": "0:null", "reasoning_summary": "x"})
     decision = unwrap(agent.choose_action(turn_state(), POKEMON))
     assert decision["type"] == "doubles_turn" and len(provider.requests) == 2
+
+
+def test_low_scoring_but_legal_second_protect_remains_a_model_choice():
+    agent, provider, lines = make_agent(lambda p, n, s: {
+        "slot_0": p["code_baseline"]["slot_0"], "slot_1": "3:null", "reasoning_summary": "Risk a second Protect."})
+    player = agent._player_for(POKEMON)
+    player.battle_memory["last_moves"] = {1: "protect"}
+    decision = unwrap(agent.choose_action(turn_state(turn=2), POKEMON))
+    assert decision["slot_1"]["move_id"] == "protect" and len(provider.requests) == 1
+    assert not any("invalid answer" in line for line in lines)
+
+
+def test_filtered_switch_menus_with_no_joint_solution_skip_model():
+    agent, provider, lines = make_agent(lambda *_: pytest.fail("joint menu is impossible; do not call the model"))
+    player = agent._player_for(POKEMON)
+    player.battle_memory["on_field"] = {0: {"species": "incineroar", "since": 1},
+                                        1: {"species": "garchomp", "since": 1}}
+    current = turn_state(turn=2)
+    for slot in current.legal_actions[0].input["action"]["slots"]:
+        slot["options"] = [{"type": "move", "move_id": "fakeout", "targets": [1, 2]},
+                           {"type": "switch", "species": "fluttermane"}]
+    decision = unwrap(agent.choose_action(current, POKEMON))
+    assert sum(decision[f"slot_{i}"]["type"] == "switch" for i in (0, 1)) == 1
+    assert not provider.requests and any("no safe joint menu" in line for line in lines)
 
 
 # -- Werewolf ------------------------------------------------------------------------------
@@ -375,7 +401,8 @@ def test_model_choosing_a_failing_fake_out_is_sent_back():
     agent.choose_action(turn_state(turn=1), POKEMON)
     decision = unwrap(agent.choose_action(turn_state(turn=2), POKEMON))
     assert decision["slot_0"]["move_id"] != "fakeout"
-    assert any("known-bad" in l for l in lines)
+    assert any("must be one of" in l for l in lines)
+    assert len(calls) == 3 and "0:1" not in calls[1]["slot_0_choices"]
     assert "0:1" in calls[0]["slot_0_choices"] and "3:1" in calls[0]["slot_0_choices"]
     foes = calls[1]["board"]["opponent_active"]
     assert all(f["can_use_fake_out_this_turn"] is False for f in foes if f)

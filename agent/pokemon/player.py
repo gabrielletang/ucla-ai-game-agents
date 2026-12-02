@@ -8,6 +8,7 @@ fails or runs out of time, the code recommendation is played.
 from __future__ import annotations
 
 import time
+from itertools import product
 
 from altruagent import GameState, LegalAction, WithReasoning
 from examples import smoke_agent
@@ -16,7 +17,7 @@ from examples.llm import pokemon as starter_pokemon
 from ..llm import Brain, object_schema
 from .battle import TurnAnalysis
 from .calc import Mon, to_id
-from .draft import card_mon, matchup_matrix, profile, public, rank_draft, recommend_lineup, seconds_until
+from .draft import card_mon, matchup_matrix, profile, public, rank_draft, recommend_lineup, seconds_until, lead_pair_rankings
 from .knowledge import PokeChampKnowledge
 
 BASE = """You are a strong Pokémon VGC player (Gen 9 doubles, level 50, no Terastallization) controlling one side of a
@@ -31,14 +32,26 @@ reasoning_summary is PUBLIC (the opponent may read it): one short sentence, no s
 DRAFT_SYSTEM = BASE + """
 This is TEAM BUILDING (draft / team preview), not a battle turn. Write `analysis` FIRST (max 50 words): what team plan
 you are building (e.g. Trick Room, Tailwind offense, weather, bulky balance), what the opponent seems to be building,
-and why your choice fits. code_score is a rough heuristic; agree with the baseline only when your plan lands there."""
+and why your choice fits. code_score is a rough heuristic; agree with the baseline only when your plan lands there.
+At preview assess plausible opposing LEAD PAIRS, especially faster double targeting and Helping Hand + a strong hit.
+Do not average away one severe matchup. Keep a plan to survive turn 1 before setting Tailwind or Trick Room.
+Psychic Surge can disable Fake Out into grounded foes and Prankster disruption; Intimidate does not weaken special attacks.
+Use damaging spread pressure against redirection when appropriate. Do not leave all meaningful damage on the bench."""
 
 SYSTEM = BASE + """
-This is a BATTLE TURN. The code's numbers and baseline IGNORE what the opponent will do; that is your job.
-Predict the opponent's most likely moves (Protect on a threatened slot, switching out of a bad matchup, priority moves,
-Fake Out ONLY if `can_use_fake_out_this_turn` is true, focus fire on your weaker slot) and choose the line that does best
-against that prediction. Focus fire to remove threats, respect speed order, never hit your own ally unless it is immune.
-Write `analysis` FIRST (max 60 words: the opponent's likely moves, then your plan), then the decision.
+This is a BATTLE TURN. Threat scenarios in the payload are estimates, not predictions or exact simulation.
+First consider the opponent simply attacking or double targeting your vulnerable slot; also compare plausible Protect,
+redirection and switches. Do not assume a threatened foe will Protect instead of taking a KO first.
+Use priority and effective speed, including Tailwind/Trick Room/weather/visible ability boosts; a slower attack does no
+damage if its user faints first. Defensive moves or switching can preserve that slot while its partner applies pressure.
+Follow Me redirects ordinary single-target attacks; doubling into the partner does NOT bypass it. Ordinary attacks do
+NOT break Protect by double targeting. Spread attacks avoid Follow Me but each protected target still blocks its hit.
+Psychic Terrain protects GROUNDED opponents from positive-priority moves, including Prankster Taunt. It does not block
+your own Tailwind or Protect. Dark opponents are immune to opposing Prankster-boosted status moves.
+Use Fake Out only on the user's first turn out, against a target it can affect. Never attack an empty ally slot.
+In a replacement phase, pass on the unaffected slot is mandatory: the opponent does not get a free attack there.
+An empty opposing active slot does NOT prove they have no reserves. Use only the roster evidence provided.
+Write `analysis` FIRST (max 80 words: the immediate threats, viable responses, then your selected line), then the decision.
 Each slot has a menu of choice ids ("option:target"), each described in words with the code's numbers. Copy one id per slot.
 Make sure the choice you pick matches what your analysis says."""
 
@@ -181,7 +194,9 @@ class PokemonPlayer:
             "matchups": "matrix[my_i][their_j] = {deal: my best hit on them, take: their best hit on me (fraction of max HP), outspeeds}",
             "matrix": matrix,
             "code_baseline": rec,
-            "guidance": "Think about which 2 of their Pokémon they are most likely to lead with and pick leads that beat that.",
+            "lead_pair_candidates": lead_pair_rankings(mine, opp_mons, my_profiles)[:5],
+            "guidance": "Compare likely opposing lead pairs and the risk of losing a member before it acts. "
+                        "Support only helps if it works against their abilities/terrain. Heuristic rankings are candidates, not commands.",
         }
         payload["pokechamp_reference"] = self.knowledge.for_decision(payload["my_roster"] + payload["opponent_roster"])
         schema_species = {"type": "array", "items": {"type": "string", "enum": roster}}
@@ -221,8 +236,31 @@ class PokemonPlayer:
             while len(menus) < 2:
                 menus.append({"null:null": "pass"})
             baseline = {f"slot_{i}": _choice_id(plan[f"slot_{i}"]) for i in (0, 1)}
+            # Preserve a legal fallback when every option is ineffective, but
+            # never reinsert a blocked target while safe menu choices exist.
             for i in (0, 1):
-                menus[i].setdefault(baseline[f"slot_{i}"], "code baseline choice")
+                if not menus[i]:
+                    menus[i][baseline[f"slot_{i}"]] = "only available code fallback"
+            if any(baseline[f"slot_{i}"] not in menus[i] for i in (0, 1)):
+                ordered = [[cid for cid in [baseline[f"slot_{i}"], *menus[i]] if cid in menus[i]] for i in (0, 1)]
+                found_joint_choice = False
+                for pair in product(*ordered):
+                    proposed = {f"slot_{i}": _parse_choice_id(cid) for i, cid in enumerate(pair)}
+                    try:
+                        candidate_action = choice.build(proposed)
+                    except (ValueError, TypeError):
+                        continue
+                    plan, plan_action = proposed, candidate_action
+                    baseline = {f"slot_{i}": cid for i, cid in enumerate(pair)}
+                    found_joint_choice = True
+                    break
+                if not found_joint_choice:
+                    # Two individually valid switches may target the same sole
+                    # reserve. Do not ask the LLM to solve an impossible menu.
+                    analysis.remember(plan_action)
+                    self.bank_spent += time.monotonic() - started
+                    self.log("[pokemon] turn: no safe joint menu; retaining the validated legal fallback")
+                    return WithReasoning(plan_action, "Playing the available legal combination.")
             payload = {
                 "decision": "doubles_turn",
                 "board": analysis.board(),
@@ -251,14 +289,14 @@ class PokemonPlayer:
                     cid = str(ans.get(f"slot_{i}"))
                     if cid not in menus[i]:
                         raise ValueError(f"slot_{i} must be one of {list(menus[i])}")
-                    opt, tgt = cid.split(":")
-                    picks[f"slot_{i}"] = {"option": None if opt == "null" else int(opt),
-                                          "target": None if tgt == "null" else int(tgt)}
+                    picks[f"slot_{i}"] = _parse_choice_id(cid)
                     rows = annotated[i] if i < len(annotated) else []
                     row = next((r for r in rows if r["option"] == picks[f"slot_{i}"]["option"]), None)
-                    if row and row.get("value", 0) <= -0.45 and cid != baseline[f"slot_{i}"]:
-                        raise ValueError(f"slot_{i} choice {cid} is a known-bad move here "
-                                         f"({row.get('note') or 'it hits your own side or fails'}); pick another")
+                    target_row = next((r for r in (row or {}).get("targets", [])
+                                       if r.get("target") == picks[f"slot_{i}"]["target"]), {})
+                    blocked = (row or {}).get("blocked_reason") or target_row.get("blocked_reason")
+                    if blocked and cid != baseline[f"slot_{i}"]:
+                        raise ValueError(f"slot_{i} choice {cid} fails here: {blocked}")
                 if len(annotated) < 2:
                     picks["slot_1"] = plan["slot_1"]
                 return choice.build(picks)
@@ -285,6 +323,11 @@ class PokemonPlayer:
 ALLY_FRIENDLY_ATTACKS = {"pollenpuff", "beatup"}
 
 
+def _parse_choice_id(cid: str) -> dict:
+    opt, tgt = cid.split(":")
+    return {"option": None if opt == "null" else int(opt), "target": None if tgt == "null" else int(tgt)}
+
+
 def _choice_id(pick: dict) -> str:
     opt, tgt = pick.get("option"), pick.get("target")
     return f"{'null' if opt is None else opt}:{'null' if tgt is None else tgt}"
@@ -294,6 +337,8 @@ def _slot_menu(rows: list[dict]) -> dict[str, str]:
     """Every legal (option, target) pair for one slot, described in plain words with the code's estimates."""
     menu: dict[str, str] = {}
     for r in rows:
+        if r.get("blocked_reason"):
+            continue
         kind = r.get("kind")
         if kind == "switch":
             menu[f"{r['option']}:null"] = (f"SWITCH to {r['switch_to']} ({r.get('hp_pct')}% HP; its best hit on foes "
@@ -308,19 +353,26 @@ def _slot_menu(rows: list[dict]) -> dict[str, str]:
         by_target = {t.get("target"): t for t in r.get("targets", [])}
         for tgt in r.get("valid_targets") or [None]:
             t = by_target.get(tgt, {})
+            if t.get("blocked_reason"):
+                continue
+            if (isinstance(tgt, int) and tgt < 0 and r.get("category") in ("Physical", "Special")
+                    and to_id(name) not in ALLY_FRIENDLY_ATTACKS):
+                continue  # also reject empty ally slots, which have no damage annotation
+            target_base = base.replace(f"BP {r.get('base_power')}", f"BP {t['base_power']}") if "base_power" in t else base
             if "hits" in t:  # spread move
                 parts = [f"{h['is']} ~{h.get('est_damage_pct_of_current_hp', 0)}% of current HP" + (" KO" if h.get("likely_ko") else "")
                          for h in t["hits"]]
-                desc = f"{base} hits " + "; ".join(parts) if parts else base
+                desc = f"{target_base} hits " + "; ".join(parts) if parts else target_base
             elif "est_damage_pct_of_current_hp" in t:
                 if str(t.get("is", "")).startswith("YOUR") and to_id(name) not in ALLY_FRIENDLY_ATTACKS:
                     continue  # attacking your own ally is almost never right; keep the menu clean
-                desc = (f"{base} → {t['is']}: ~{t['est_damage_pct_of_current_hp']}% of its current HP"
+                desc = (f"{target_base} → {t['is']}: ~{t['est_damage_pct_of_current_hp']}% of its current HP"
                         + (", likely KO" if t.get("likely_ko") else "") + (f", effectiveness x{t['effectiveness']}" if t.get("effectiveness", 1) != 1 else "")
                         + (", may be immune (ability)" if t.get("maybe_immune_by_ability") else ""))
             elif t.get("is"):
-                desc = f"{base} → {t['is']}"
+                desc = f"{target_base} → {t['is']}"
             else:
-                desc = base
-            menu[f"{r['option']}:{'null' if tgt is None else tgt}"] = desc + note
+                desc = target_base
+            risks = list(dict.fromkeys([*r.get("risk_notes", []), *t.get("risk_notes", [])]))
+            menu[f"{r['option']}:{'null' if tgt is None else tgt}"] = desc + note + (" Risks: " + "; ".join(risks) if risks else "")
     return menu

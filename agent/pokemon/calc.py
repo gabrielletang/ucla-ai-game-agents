@@ -134,7 +134,7 @@ class Mon:
 
     def __init__(self, name, *, types=None, base=None, evs=None, ivs=None, nature=None, item=None,
                  ability=None, moves=None, hp_fraction=1.0, status=None, boosts=None, known_set=False,
-                 level=LEVEL):
+                 level=LEVEL, grounded=None, effects=None):
         dex = species(name) or {}
         self.name = str(name)
         self.types = [str(t).capitalize() for t in (types or dex.get("types") or ["Normal"])]
@@ -149,6 +149,8 @@ class Mon:
         self.status = (status or "").lower() or None
         self.boosts = {k: int(v) for k, v in (boosts or {}).items() if isinstance(v, (int, float))}
         self.level = level
+        self.grounded = grounded if isinstance(grounded, bool) else None
+        self.effects = effects
 
     def stat(self, s: str) -> float:
         value = self.stats.get(s, 100)
@@ -167,6 +169,83 @@ class Mon:
         return self.stats["hp"]
 
 
+TYPE_CHANGERS = {"pixilate": "Fairy", "aerilate": "Flying", "refrigerate": "Ice", "galvanize": "Electric"}
+# These moves determine their own type and are exempt from the Normal conversion.
+VARIABLE_TYPE_MOVES = {"judgment", "multiattack", "naturalgift", "revelationdance", "technoblast",
+                       "terrainpulse", "weatherball"}
+WEIGHT_BASED_MOVES = {"heavyslam", "heatcrash", "lowkick", "grassknot"}
+
+
+def _weight(mon: Mon) -> float:
+    weight = float((species(mon.name) or {}).get("weightkg") or 100)
+    weight *= 2 if mon.ability == "heavymetal" else 0.5 if mon.ability == "lightmetal" else 1
+    return max(0.1, weight * (0.5 if mon.item == "floatstone" else 1))
+
+
+def effective_base_power(attacker: Mon, defender: Mon, move_name) -> float:
+    """Weight-based attacks have base power zero in the static move table."""
+    mid = to_id(move_name)
+    if mid in ("heavyslam", "heatcrash"):
+        ratio = _weight(attacker) / _weight(defender)
+        return min(120, 20 * (int(ratio) + 1)) if ratio >= 2 else 40
+    if mid in ("lowkick", "grassknot"):
+        return 20 * (1 + sum(_weight(defender) >= threshold for threshold in (10, 25, 50, 100, 200)))
+    return (move(mid) or {}).get("bp") or 0
+
+
+def effective_move_type(attacker: Mon, move_name) -> str:
+    """Move type after the known -ate ability; never infer an unrevealed ability."""
+    mv = move(move_name) or {}
+    original = mv.get("type", "Normal")
+    if original == "Normal" and to_id(move_name) not in VARIABLE_TYPE_MOVES:
+        return TYPE_CHANGERS.get(attacker.ability, original)
+    return original
+
+
+def is_grounded(mon: Mon) -> bool:
+    """Grounding estimate; an explicit server observation takes precedence."""
+    if mon.grounded is not None:
+        return mon.grounded
+    if mon.item == "ironball":
+        return True
+    return "Flying" not in mon.types and mon.ability != "levitate" and mon.item != "airballoon"
+
+
+def _paradox_stat(mon: Mon, *, weather=None, terrain=None, effects=None) -> str | None:
+    if mon.ability not in ("protosynthesis", "quarkdrive"):
+        return None
+    visible = to_id(str(mon.effects if effects is None else effects))
+    for stat in STATS[1:]:
+        if mon.ability + stat in visible:
+            return stat
+    active = mon.item == "boosterenergy"
+    if mon.ability == "protosynthesis":
+        active |= "sun" in to_id(weather) or "desolate" in to_id(weather)
+    else:
+        active |= "electric" in to_id(terrain)
+    if not active or not mon.known_set:
+        return None
+    # Determine the boosted stat before item, paralysis and ability multipliers.
+    def staged(stat):
+        n = mon.boosts.get(stat, 0)
+        return mon.stats[stat] * ((2 + n) / 2 if n >= 0 else 2 / (2 - n))
+    return max(STATS[1:], key=staged)
+
+
+def effective_speed(mon: Mon, *, weather=None, terrain=None, tailwind=False, effects=None) -> float:
+    """Speed estimate including known field/ability effects, before move priority."""
+    value = mon.stat("spe")
+    w, t = to_id(weather), to_id(terrain)
+    active_weather = {"swiftswim": "rain" in w or "primordial" in w,
+                      "chlorophyll": "sun" in w or "desolate" in w,
+                      "sandrush": "sand" in w, "slushrush": "snow" in w or "hail" in w}
+    if active_weather.get(mon.ability, False) or (mon.ability == "surgesurfer" and "electric" in t):
+        value *= 2
+    if _paradox_stat(mon, weather=weather, terrain=terrain, effects=effects) == "spe":
+        value *= 1.5
+    return value * (2 if tailwind else 1)
+
+
 def _immune_by_ability(mtype: str, defender: Mon) -> float:
     """1.0 = surely immune, 0.0 = surely not, in between = some possible abilities grant immunity."""
     abil = defender.possible_abilities
@@ -177,12 +256,13 @@ def _immune_by_ability(mtype: str, defender: Mon) -> float:
 
 
 def estimate_damage(attacker: Mon, defender: Mon, move_name, *, spread_hits: int = 1, weather: str | None = None,
-                    helping_hand=False) -> dict:
+                    helping_hand=False, terrain: str | None = None) -> dict:
     """Average damage as a fraction of the defender's max HP, plus effectiveness info."""
     mv = move(move_name)
-    if not mv or mv.get("category") == "Status" or not mv.get("bp"):
+    bp = effective_base_power(attacker, defender, move_name)
+    if not mv or mv.get("category") == "Status" or not bp:
         return {"pct": 0.0, "eff": 1.0, "status": True}
-    mtype = mv["type"]
+    mtype = effective_move_type(attacker, move_name)
     eff = type_multiplier(mtype, defender.types)
     # Common type-changing / special cases kept minimal on purpose.
     if mtype == "Ground" and defender.item == "airballoon":
@@ -192,24 +272,32 @@ def estimate_damage(attacker: Mon, defender: Mon, move_name, *, spread_hits: int
         return {"pct": 0.0, "eff": 0.0, "status": False}
     physical = mv["category"] == "Physical"
     a_stat = attacker.stat("atk" if physical else "spa")
+    attack_stat = "atk" if physical else "spa"
     if to_id(move_name) == "bodypress":
         a_stat = attacker.stat("def")
+        attack_stat = "def"
     d_stat = defender.stat("def" if physical else "spd")
+    defense_stat = "def" if physical else "spd"
     if to_id(move_name) in ("psyshock", "psystrike", "secretsword"):
         d_stat = defender.stat("def")
+        defense_stat = "def"
+    if _paradox_stat(attacker, weather=weather, terrain=terrain) == attack_stat:
+        a_stat *= 1.3
+    if _paradox_stat(defender, weather=weather, terrain=terrain) == defense_stat:
+        d_stat *= 1.3
     if physical and attacker.ability in ("hugepower", "purepower"):
         a_stat *= 2
     if attacker.item == ("choiceband" if physical else "choicespecs"):
         a_stat *= 1.5
     if not physical and defender.item == "assaultvest":
         d_stat *= 1.5
-    bp = mv["bp"]
+    original_bp = bp
     hits = mv.get("multihit")
     if isinstance(hits, list):
         bp *= (hits[0] + hits[-1]) / 2 if attacker.ability != "skilllink" else hits[-1]
     elif isinstance(hits, int):
         bp *= hits
-    if attacker.ability == "technician" and mv["bp"] <= 60:
+    if attacker.ability == "technician" and original_bp <= 60:
         bp *= 1.5
     if attacker.ability == "sheerforce" and mv.get("secondary"):
         bp *= 1.3
@@ -217,6 +305,8 @@ def estimate_damage(attacker: Mon, defender: Mon, move_name, *, spread_hits: int
         bp *= 1.3
     base = math.floor(math.floor(math.floor(2 * attacker.level / 5 + 2) * bp * a_stat / max(1, d_stat)) / 50) + 2
     mod = 1.0
+    if mtype != mv["type"] and attacker.ability in TYPE_CHANGERS:
+        mod *= 1.2
     if spread_hits > 1 and mv.get("target") in SPREAD_TARGETS:
         mod *= 0.75
     w = (weather or "").lower()
@@ -235,6 +325,14 @@ def estimate_damage(attacker: Mon, defender: Mon, move_name, *, spread_hits: int
         mod *= 1.2
     if helping_hand:
         mod *= 1.5
+    field_type = next((kind for kind in ("Psychic", "Electric", "Grass")
+                       if ("grassy" if kind == "Grass" else kind.lower()) in to_id(terrain)), None)
+    if field_type == mtype and is_grounded(attacker):
+        mod *= 1.3
+    if "misty" in to_id(terrain) and mtype == "Dragon" and is_grounded(defender):
+        mod *= 0.5
+    if "grassy" in to_id(terrain) and to_id(move_name) in ("earthquake", "bulldoze", "magnitude") and is_grounded(defender):
+        mod *= 0.5
     if defender.ability == "multiscale" and defender.hp_fraction >= 0.999:
         mod *= 0.5
     acc = mv.get("acc")
@@ -244,9 +342,9 @@ def estimate_damage(attacker: Mon, defender: Mon, move_name, *, spread_hits: int
     return {"pct": round(pct, 3), "eff": eff, "acc": acc, "status": False, "maybe_immune": immune_share > 0}
 
 
-def speed_order(a: Mon, b: Mon, trick_room=False, tailwind_a=False, tailwind_b=False) -> str:
-    sa = a.stat("spe") * (2 if tailwind_a else 1)
-    sb = b.stat("spe") * (2 if tailwind_b else 1)
+def speed_order(a: Mon, b: Mon, trick_room=False, tailwind_a=False, tailwind_b=False, *, weather=None, terrain=None) -> str:
+    sa = effective_speed(a, weather=weather, terrain=terrain, tailwind=tailwind_a)
+    sb = effective_speed(b, weather=weather, terrain=terrain, tailwind=tailwind_b)
     if abs(sa - sb) < 1:
         return "tie"
     faster = sa > sb

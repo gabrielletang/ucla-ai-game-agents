@@ -5,8 +5,8 @@ from __future__ import annotations
 import itertools
 from datetime import datetime, timezone
 
-from .calc import (Mon, NOTABLE_ABILITIES, SPREAD_TARGETS, data, estimate_damage, move, move_tags, species,
-                   to_id, type_multiplier, weaknesses)
+from .calc import (Mon, NOTABLE_ABILITIES, SPREAD_TARGETS, TYPE_CHANGERS, WEIGHT_BASED_MOVES, data, effective_move_type, effective_speed,
+                   estimate_damage, move, move_tags, species, to_id, type_multiplier, weaknesses)
 
 SPEED_CONTROL = {"tailwind", "trickroom", "icywind", "electroweb", "thunderwave"}
 REDIRECT = {"followme", "ragepowder"}
@@ -21,8 +21,14 @@ def card_mon(card: dict) -> Mon:
 def _attacking_moves(mon: Mon):
     for m in mon.moves:
         mv = move(m)
-        if mv and mv.get("category") in ("Physical", "Special") and mv.get("bp"):
+        if mv and mv.get("category") in ("Physical", "Special") and (mv.get("bp") or m in WEIGHT_BASED_MOVES):
             yield m, mv
+
+
+def _profile_power(mid: str, mv: dict) -> float:
+    # Draft profiles have no particular target. Use a neutral 80 BP estimate;
+    # matchup_matrix and _preview_hit resolve the actual weights in calc.
+    return 80 if mid in WEIGHT_BASED_MOVES else mv["bp"]
 
 
 def profile(card: dict) -> dict:
@@ -36,12 +42,14 @@ def profile(card: dict) -> dict:
             stat *= 2
         acc = mv.get("acc")
         acc = 1.0 if not isinstance(acc, (int, float)) or acc is True else acc / 100
-        stab = 1.5 if mv["type"] in mon.types else 1.0
+        mtype = effective_move_type(mon, m)
+        stab = 1.5 if mtype in mon.types else 1.0
         spread = 1.15 if mv.get("target") in SPREAD_TARGETS else 1.0
-        powers.append(mv["bp"] * stab * acc * spread * stat / 100)
+        type_change_boost = 1.2 if mtype != mv["type"] and mon.ability in TYPE_CHANGERS else 1.0
+        powers.append(_profile_power(m, mv) * stab * type_change_boost * acc * spread * stat / 100)
         cats[mv["category"]] += 1
         for t in data()["typechart"]:
-            if type_multiplier(mv["type"], [t]) > 1:
+            if type_multiplier(mtype, [t]) > 1:
                 coverage.add(t)
     powers.sort(reverse=True)
     offense = sum(powers[:2]) / 2 if powers else 0.0
@@ -208,7 +216,7 @@ def matchup_matrix(mine: list[Mon], theirs: list[Mon]) -> list[list[dict]]:
             else:
                 their_best = max((estimate_damage(d, a, m)["pct"] for m in d.moves), default=0.0)
             row.append({"deal": round(mine_best, 2), "take": round(their_best, 2),
-                        "outspeeds": a.stat("spe") > d.stat("spe")})
+                        "outspeeds": effective_speed(a) > effective_speed(d)})
         out.append(row)
     return out
 
@@ -226,27 +234,155 @@ def _assumed_threat(attacker: Mon, defender: Mon) -> float:
     return best
 
 
+def _lead_field(mons: list[Mon]) -> tuple[str | None, str | None]:
+    """Known entry setters only; competing setters remain uncertain here."""
+    weather = {"drizzle": "Rain", "drought": "SunnyDay", "sandstream": "Sandstorm", "snowwarning": "Snow"}
+    terrain = {"psychicsurge": "PsychicTerrain", "electricsurge": "ElectricTerrain",
+               "grassysurge": "GrassyTerrain", "mistysurge": "MistyTerrain"}
+    weathers = {weather[m.ability] for m in mons if m.ability in weather}
+    terrains = {terrain[m.ability] for m in mons if m.ability in terrain}
+    return (next(iter(weathers)) if len(weathers) == 1 else None,
+            next(iter(terrains)) if len(terrains) == 1 else None)
+
+
+def _grounded(mon: Mon) -> bool:
+    return "Flying" not in mon.types and mon.ability != "levitate" and mon.item != "airballoon"
+
+
+def _physical_share(mon: Mon) -> float:
+    powers = {"Physical": 0.0, "Special": 0.0}
+    for mid, mv in _attacking_moves(mon):
+        powers[mv["category"]] += _profile_power(mid, mv) * mon.stat("atk" if mv["category"] == "Physical" else "spa")
+    total = sum(powers.values())
+    return powers["Physical"] / total if total else 0.0
+
+
+def _fake_out_works(defender: Mon, foes: list[Mon], terrain: str | None) -> bool:
+    return not ("Ghost" in defender.types or defender.ability in ("innerfocus", "shielddust")
+                or defender.item == "covertcloak"
+                or any(m.ability in ("armortail", "queenlymajesty", "dazzling") for m in foes)
+                or (terrain == "PsychicTerrain" and _grounded(defender)))
+
+
+def _preview_hit(attacker: Mon, defender: Mon, *, weather=None, terrain=None,
+                 helping_hand=False, before_action=False, defenders=()) -> float:
+    """Best known damaging hit. 'before_action' assumes defender uses a normal-priority move.
+
+    This is a risk estimate, not a prediction or a complete turn simulator.
+    Unknown move sets use the existing generic STAB estimate.
+    """
+    faster = effective_speed(attacker, weather=weather, terrain=terrain) >= effective_speed(
+        defender, weather=weather, terrain=terrain)
+    if not attacker.moves:
+        return _assumed_threat(attacker, defender) * (1.5 if helping_hand else 1) if faster or not before_action else 0.0
+    hits = []
+    for mid, mv in _attacking_moves(attacker):
+        priority = mv.get("pri", 0)
+        if before_action and (priority < 0 or (priority == 0 and not faster)):
+            continue
+        if priority > 0 and terrain == "PsychicTerrain" and _grounded(defender):
+            continue
+        if priority > 0 and any(d.ability in ("armortail", "queenlymajesty", "dazzling") for d in defenders):
+            continue
+        hits.append(estimate_damage(attacker, defender, mid, weather=weather, terrain=terrain,
+                                    helping_hand=helping_hand,
+                                    spread_hits=2 if mv.get("target") in SPREAD_TARGETS else 1)["pct"])
+    return max(hits, default=0.0)
+
+
+def _pair_scenario(mine: list[Mon], foes: list[Mon]) -> dict:
+    weather, terrain = _lead_field(mine + foes)
+    # Each focus-fire alternative spends both opponents' turns. Helping Hand
+    # replaces the helper's own attack; it is never added on top of two hits.
+    early = []
+    for defender in mine:
+        hits = [_preview_hit(f, defender, weather=weather, terrain=terrain,
+                             before_action=True, defenders=mine) for f in foes]
+        alternatives = [sum(hits)]
+        for attacker, helper in ((0, 1), (1, 0)):
+            if "helpinghand" in foes[helper].moves:
+                alternatives.append(_preview_hit(foes[attacker], defender, weather=weather, terrain=terrain,
+                                                  helping_hand=True, before_action=True, defenders=mine))
+        early.append(max(alternatives))
+    damage = [[_preview_hit(a, d, weather=weather, terrain=terrain, defenders=foes) for d in foes] for a in mine]
+    # Distinct attackers cover distinct opponents. Do not count one attacker's
+    # best move against both slots as two independently available actions.
+    pressure = max(min(damage[0][0], 1.25) + min(damage[1][1], 1.25),
+                   min(damage[0][1], 1.25) + min(damage[1][0], 1.25)) / 2
+    risk = 0.16 * sum(min(t, 1.6) for t in early) + 0.25 * max(min(t, 1.6) for t in early)
+    risk += 0.35 * sum(t >= 1.0 for t in early)
+    support = 0.0
+    if any("fakeout" in m.moves for m in mine):
+        support += 0.06 * sum(_fake_out_works(f, foes, terrain) for f in foes)
+    if any(m.ability == "intimidate" for m in mine):
+        # Intimidate does not blunt special attackers or reward itself merely
+        # for existing. Defiant/Competitive and stat-drop immunity negate this bonus.
+        support += 0.06 * sum(_physical_share(f) for f in foes if f.ability not in (
+            "defiant", "competitive", "clearbody", "whitesmoke", "fullmetalbody", "innerfocus"))
+    for i, setter in enumerate(mine):
+        if "tailwind" in setter.moves and (setter.ability == "prankster" or early[i] < 1):
+            support += 0.025 * sum(
+                effective_speed(a, weather=weather, terrain=terrain) <= effective_speed(f, weather=weather, terrain=terrain)
+                < effective_speed(a, weather=weather, terrain=terrain, tailwind=True)
+                for a in mine for f in foes)
+            break
+    if any("trickroom" in m.moves and early[i] < 1 for i, m in enumerate(mine)):
+        support += 0.025 * sum(effective_speed(a, weather=weather, terrain=terrain) <
+                              effective_speed(f, weather=weather, terrain=terrain) for a in mine for f in foes)
+    if any(set(m.moves) & REDIRECT and early[i] < early[1 - i] for i, m in enumerate(mine)):
+        support += 0.06
+    return {"score": pressure + support - risk, "early_focus_damage": [round(t, 3) for t in early],
+            "potential_early_kos": sum(t >= 1 for t in early), "support_value": round(support, 3)}
+
+
+def lead_pair_rankings(my_mons: list[Mon], opp_mons: list[Mon], my_profiles: list[dict] | None = None) -> list[dict]:
+    """Rank all own pairs over all opponent pairs; worst-case is a risk scenario, not a forecast.
+
+    Mixed average/worst-case scoring keeps offensive pressure relevant while
+    exposing dangerous first-turn focus fire that a six-opponent mean hides.
+    Indices refer to the input rosters, and names are included for LLM payloads.
+    """
+    opponent_pairs = list(itertools.combinations(range(len(opp_mons)), 2))
+    out = []
+    for pair in itertools.combinations(range(len(my_mons)), 2):
+        scenarios = [(foe_pair, _pair_scenario([my_mons[i] for i in pair], [opp_mons[i] for i in foe_pair]))
+                     for foe_pair in opponent_pairs]
+        if scenarios:
+            worst_pair, worst = min(scenarios, key=lambda item: item[1]["score"])
+            mean_score = sum(s["score"] for _, s in scenarios) / len(scenarios)
+            score = 0.65 * mean_score + 0.35 * worst["score"]
+        else:
+            worst_pair, worst, score = (), {"early_focus_damage": [], "potential_early_kos": 0}, 0.0
+        out.append({"leads": list(pair), "lead_species": [my_mons[i].name for i in pair],
+                    "score": round(score, 4), "worst_opponent_leads": list(worst_pair),
+                    "worst_opponent_species": [opp_mons[i].name for i in worst_pair],
+                    "worst_early_focus_damage": worst["early_focus_damage"],
+                    "worst_potential_early_kos": worst["potential_early_kos"],
+                    "risk_note": "Conservative focus-fire/Helping Hand estimate before normal-priority actions; not a prediction."})
+    return sorted(out, key=lambda row: row["score"], reverse=True)
+
+
 def recommend_lineup(my_mons: list[Mon], opp_mons: list[Mon], my_profiles: list[dict]) -> tuple[list[int], list[int], list[float]]:
     matrix = matchup_matrix(my_mons, opp_mons)
     values = []
-    for i, row in enumerate(matrix):
-        v = 0.0
-        for cell in row:
-            v += min(cell["deal"], 1.2) - 0.7 * min(cell["take"], 1.2) + (0.08 if cell["outspeeds"] else 0)
-        tags = my_profiles[i]["tags"] if i < len(my_profiles) else []
-        v += 0.25 * sum(1 for t in tags if t in ("Fake Out (flinch turn 1)", "Intimidate", "speed control (Tailwind)",
-                                                  "Trick Room", "redirection"))
-        values.append(round(v / max(1, len(row)), 3))
-    order = sorted(range(len(my_mons)), key=lambda i: values[i], reverse=True)
-    bring = order[:4]
-    best_pair, best_val = bring[:2], -1e9
-    for a, b in itertools.combinations(bring, 2):
-        v = values[a] + values[b]
-        tags = set((my_profiles[a]["tags"] if a < len(my_profiles) else []) + (my_profiles[b]["tags"] if b < len(my_profiles) else []))
-        if "Fake Out (flinch turn 1)" in tags:
-            v += 0.15
-        if tags & {"speed control (Tailwind)", "Trick Room", "redirection"}:
-            v += 0.1
-        if v > best_val:
-            best_pair, best_val = [a, b], v
-    return bring, best_pair, values
+    for row in matrix:
+        exchanges = [min(c["deal"], 1.25) - 0.55 * min(c["take"], 1.6) + (0.08 if c["outspeeds"] else 0)
+                     - (0.3 if not c["outspeeds"] and c["take"] >= 1 else 0) for c in row]
+        # Preserve per-Pokémon values for callers, with a modest weakest-matchup
+        # term instead of allowing many easy opponents to hide one lethal threat.
+        values.append(round(0.8 * sum(exchanges) / len(exchanges) + 0.2 * min(exchanges), 3) if exchanges else 0.0)
+    pairs = lead_pair_rankings(my_mons, opp_mons, my_profiles)
+    best, best_score = None, -float("inf")
+    for bring in itertools.combinations(range(len(my_mons)), min(4, len(my_mons))):
+        lead = next((p for p in pairs if set(p["leads"]) <= set(bring)), None)
+        # Coverage rewards a complementary answer to each foe rather than four
+        # individually strong Pokémon all beating the same easy opponents.
+        coverage = sum(max(min(matrix[i][j]["deal"], 1.25) - 0.35 * min(matrix[i][j]["take"], 1.6)
+                           for i in bring) for j in range(len(opp_mons))) / max(1, len(opp_mons)) if bring else 0.0
+        score = 0.6 * coverage + 0.25 * sum(values[i] for i in bring) / max(1, len(bring))
+        score += 0.7 * (lead["score"] if lead else 0.0)
+        if score > best_score:
+            best = (list(bring), list(lead["leads"]) if lead else list(bring[:2]))
+            best_score = score
+    bring, leads = best if best is not None else ([], [])
+    return bring, leads, values
