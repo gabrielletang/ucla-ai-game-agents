@@ -1,0 +1,6 @@
+[submodule "vendor/stackelberg-speaker"]
+	path = vendor/stackelberg-speaker
+	url = https://github.com/CjangCjengh/leader_follower.git
+[submodule "vendor/pokechamp"]
+	path = vendor/pokechamp
+	url = https://github.com/sethkarten/pokechamp.git
