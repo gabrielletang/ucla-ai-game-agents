@@ -19,6 +19,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from altruagent import TERMINATE_MESSAGING, DecisionContext, GameState
+from altruagent.console import print_line
 from examples import smoke_agent
 
 from .llm import Brain
@@ -77,4 +78,4 @@ def _safe_move(state: GameState):
 
 def create_agent():
     load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # never overrides real env vars
-    return TournamentAgent()
+    return TournamentAgent(log=print_line)

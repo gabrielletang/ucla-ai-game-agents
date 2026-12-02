@@ -69,3 +69,5 @@ Waiting for assignments uses **no AI tokens**. Active game decisions call the LL
 - Stackelberg Refiner: separately deploy **Qwen2.5-7B-Instruct with the upstream Werewolf LoRA adapter**, expose a compatible `/chat/completions` endpoint, and set the `STACKELBERG_REFINER_*` variables shown in `.env.example`. A generic model endpoint alone is not that trained adapter. This integration is a course variant: it supplies public state and public speech, withholds the true private role, and leaves votes/night actions unchanged. Failed refinement retains the base draft. Deployment and paper-result reproduction are not part of the default installation.
 
 Tests validate interfaces, action handling and isolation; they do not establish a win rate or reproduce either paper's benchmark. Rules and runtime protocol are described in [GAMES.md](GAMES.md); the original starter documentation is preserved in [docs/STARTER_README.md](docs/STARTER_README.md).
+
+The first two real platform games, API checks and measured response times are recorded in [docs/VALIDATION.md](docs/VALIDATION.md).
