@@ -28,11 +28,13 @@ python -m agent.configure_keys
 
 The configuration command privately prompts for two keys and saves them to the ignored local `.env`. Empty input preserves an existing value.
 
-- `OPENAI_API_KEY`: your OpenAI API key. Initial model: `OPENAI_MODEL=gpt-4.1`.
+- `OPENAI_API_KEY`: your OpenAI API key. Both game agents default to **GPT-6 Sol**: `OPENAI_MODEL=gpt-6-sol`.
 - `ALTRUAGENT_OFFICIAL_AGENT_KEY`: the Official Agent Key from the platform **Agent Configuration** page.
 - On that page, set the public repository to `https://github.com/gabrielletang/ucla-ai-game-agents`.
 
 No additional “agent API” service is required for the baseline. Do not put keys in `.command` scripts, source files or GitHub. `.env.example` contains blank placeholders only.
+
+The exact API model ID is [`gpt-6-sol`](https://developers.openai.com/api/docs/models/gpt-6-sol), not `gpt-6`. For an existing installation, set `OPENAI_MODEL=gpt-6-sol` in your local `.env`, then restart the runtime after any active games finish. Pulling this repository or rerunning key setup does not overwrite an existing `.env`. This changes the model used by both game agents; it does not enable PokéChamp's original search or the optional trained Werewolf Refiner. Earlier validation records retain the model actually used in those runs.
 
 For an existing checkout, download pinned sources with `git submodule update --init --recursive`. On macOS, the Chinese `.command` launchers provide installation, key configuration and game modes; the Chinese guide is [使用说明.md](使用说明.md).
 

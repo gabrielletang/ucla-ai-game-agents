@@ -55,7 +55,7 @@ plays its fallback rather than let the clock run out. Werewolf and Red Alert
 are unchanged.
 
 Configuration (environment or the starter's gitignored ``.env``):
-``OPENAI_API_KEY`` (required), ``OPENAI_MODEL`` (default ``gpt-4o-mini``),
+``OPENAI_API_KEY`` (required), ``OPENAI_MODEL`` (default ``gpt-6-sol``),
 ``OPENAI_BASE_URL`` (optional). The key is never printed or logged.
 """
 

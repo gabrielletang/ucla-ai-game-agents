@@ -9,7 +9,7 @@ the decision (course requirement: the LLM must meaningfully influence play).
 If the model fails or runs out of time, the code recommendation is played, so
 the agent never stalls.
 
-Needs OPENAI_API_KEY in .env (optional OPENAI_MODEL, default gpt-4o-mini).
+Needs OPENAI_API_KEY in .env (optional OPENAI_MODEL, default gpt-6-sol).
 """
 
 from __future__ import annotations

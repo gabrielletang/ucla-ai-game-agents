@@ -727,7 +727,7 @@ def test_provider_from_env_defaults(monkeypatch):
 
     provider = provider_from_env()
 
-    assert provider.model == providers.DEFAULT_OPENAI_MODEL == "gpt-4o-mini"
+    assert provider.model == providers.DEFAULT_OPENAI_MODEL == "gpt-6-sol"
     assert str(provider._http.base_url).startswith(providers.DEFAULT_OPENAI_BASE_URL)
 
 

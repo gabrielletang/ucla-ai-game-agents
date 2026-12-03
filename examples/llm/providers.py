@@ -15,7 +15,7 @@ from typing import Protocol
 
 import httpx
 
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_MODEL = "gpt-6-sol"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 REQUEST_TIMEOUT_SECONDS = 60.0
 
